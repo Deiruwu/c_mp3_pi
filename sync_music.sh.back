@@ -1,0 +1,190 @@
+#!/bin/bash
+
+################################################################################
+# Script de Sincronización de Música FLAC
+# Ubicación: ~/pi_proyect/sync_music.sh
+# Base de datos: ~/pi_proyect/reproductor.db
+# Carpeta de música: ~/Música
+################################################################################
+
+# ============================================================================
+# CONFIGURACIÓN DE RUTAS
+# ============================================================================
+SCRIPT_DIR="$HOME/pi_proyect"
+DB_PATH="$SCRIPT_DIR/reproductor.db"
+MUSIC_DIR="$HOME/Música"
+TIMESTAMP_FILE="$SCRIPT_DIR/ultimo_check.txt"
+
+# ============================================================================
+# VALIDACIÓN DE DEPENDENCIAS
+# ============================================================================
+if ! command -v ffprobe &> /dev/null; then
+    echo "ERROR: ffprobe no está instalado. Instala: sudo apt install ffmpeg"
+    exit 1
+fi
+
+if ! command -v sqlite3 &> /dev/null; then
+    echo "ERROR: sqlite3 no está instalado. Instala: sudo apt install sqlite3"
+    exit 1
+fi
+
+# ============================================================================
+# VALIDACIÓN DE EXISTENCIA DE ARCHIVOS
+# ============================================================================
+if [ ! -f "$DB_PATH" ]; then
+    echo "ERROR: Base de datos no encontrada en $DB_PATH"
+    exit 1
+fi
+
+if [ ! -d "$MUSIC_DIR" ]; then
+    echo "ERROR: Carpeta de música no encontrada en $MUSIC_DIR"
+    exit 1
+fi
+
+# ============================================================================
+# OBTENCIÓN DE TIMESTAMPS
+# ============================================================================
+CURRENT_TIMESTAMP=$(stat -c %Y "$MUSIC_DIR")
+
+if [ -f "$TIMESTAMP_FILE" ]; then
+    OLD_TIMESTAMP=$(cat "$TIMESTAMP_FILE")
+else
+    OLD_TIMESTAMP=""
+fi
+
+# ============================================================================
+# COMPARACIÓN DE TIMESTAMPS
+# ============================================================================
+if [ "$CURRENT_TIMESTAMP" = "$OLD_TIMESTAMP" ]; then
+    echo "No hay cambios detectados en $MUSIC_DIR"
+    echo "Última sincronización: $(date -d @$OLD_TIMESTAMP '+%Y-%m-%d %H:%M:%S')"
+    exit 0
+fi
+
+# ============================================================================
+# INICIO DEL ESCANEO
+# ============================================================================
+echo "======================================"
+echo "Iniciando sincronización de música"
+echo "======================================"
+echo "Carpeta: $MUSIC_DIR"
+echo "Base de datos: $DB_PATH"
+echo ""
+
+CANCIONES_AGREGADAS=0
+CANCIONES_EXISTENTES=0
+
+# ============================================================================
+# FUNCIÓN PARA EXTRAER METADATOS CON FFPROBE
+# ============================================================================
+extraer_metadatos() {
+    local archivo="$1"
+    
+    # Extrae metadatos usando ffprobe con formato específico
+    local titulo=$(ffprobe -v error -show_entries format_tags=title -of default=noprint_wrappers=1:nokey=1 "$archivo" 2>/dev/null)
+    local album_artist=$(ffprobe -v error -show_entries format_tags=album_artist -of default=noprint_wrappers=1:nokey=1 "$archivo" 2>/dev/null)
+    local artist=$(ffprobe -v error -show_entries format_tags=artist -of default=noprint_wrappers=1:nokey=1 "$archivo" 2>/dev/null)
+    local album=$(ffprobe -v error -show_entries format_tags=album -of default=noprint_wrappers=1:nokey=1 "$archivo" 2>/dev/null)
+    local duracion_segundos=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$archivo" 2>/dev/null)
+    
+    # Si existe album_artist, lo usamos; si no, usamos artist
+    local artista_final="$album_artist"
+    if [ -z "$artista_final" ]; then
+        artista_final="$artist"
+    fi
+    
+    # Convierte duración a milisegundos (ffprobe da segundos con decimales)
+    local duracion_ms=0
+    if [ -n "$duracion_segundos" ] && [ "$duracion_segundos" != "N/A" ]; then
+        # Multiplica por 1000 y trunca decimales
+        duracion_ms=$(echo "$duracion_segundos * 1000 / 1" | bc)
+    fi
+    
+    # Retorna formato: titulo|artista|album|duracion_ms
+    echo "$titulo"
+    echo "$artista_final"
+    echo "$album"
+    echo "$duracion_ms"
+}
+
+# ============================================================================
+# ESCANEO RECURSIVO DE ARCHIVOS .flac
+# ============================================================================
+while IFS= read -r -d '' ARCHIVO; do
+    
+    # Obtiene ruta absoluta
+    RUTA_COMPLETA=$(realpath "$ARCHIVO")
+    
+    # Escapa comillas para verificación en SQL
+    RUTA_CHECK=$(echo "$RUTA_COMPLETA" | sed "s/'/''/g")
+    
+    # Verifica si ya existe en la base de datos
+    EXISTE=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM canciones WHERE ruta = '$RUTA_CHECK';")
+    
+    if [ "$EXISTE" -gt 0 ]; then
+        CANCIONES_EXISTENTES=$((CANCIONES_EXISTENTES + 1))
+        continue
+    fi
+    
+    # Extrae metadatos
+    METADATOS=$(extraer_metadatos "$ARCHIVO")
+    
+    # Lee cada línea del resultado
+    TITULO=$(echo "$METADATOS" | sed -n '1p')
+    ARTISTA=$(echo "$METADATOS" | sed -n '2p')
+    ALBUM=$(echo "$METADATOS" | sed -n '3p')
+    DURACION_MS=$(echo "$METADATOS" | sed -n '4p')
+    
+    # Valores por defecto si están vacíos
+    if [ -z "$TITULO" ]; then
+        TITULO=$(basename "$ARCHIVO" .flac)
+    fi
+    
+    if [ -z "$ARTISTA" ]; then
+        ARTISTA="Desconocido"
+    fi
+    
+    if [ -z "$ALBUM" ]; then
+        ALBUM="Desconocido"
+    fi
+    
+    if [ -z "$DURACION_MS" ] || [ "$DURACION_MS" = "0" ]; then
+        DURACION_MS=0
+    fi
+    
+    # Escapa comillas simples para SQL
+    TITULO_ESC=$(echo "$TITULO" | sed "s/'/''/g")
+    ARTISTA_ESC=$(echo "$ARTISTA" | sed "s/'/''/g")
+    ALBUM_ESC=$(echo "$ALBUM" | sed "s/'/''/g")
+    RUTA_ESC=$(echo "$RUTA_COMPLETA" | sed "s/'/''/g")
+    
+    # Inserta en base de datos
+    sqlite3 "$DB_PATH" "INSERT INTO canciones (titulo, artista, album, duracion, ruta) VALUES ('$TITULO_ESC', '$ARTISTA_ESC', '$ALBUM_ESC', $DURACION_MS, '$RUTA_ESC');"
+    
+    if [ $? -eq 0 ]; then
+        echo "✓ Agregado: $TITULO - $ARTISTA"
+        CANCIONES_AGREGADAS=$((CANCIONES_AGREGADAS + 1))
+    else
+        echo "✗ Error al agregar: $ARCHIVO"
+    fi
+    
+done < <(find "$MUSIC_DIR" -type f -iname "*.flac" -print0)
+
+# ============================================================================
+# ACTUALIZACIÓN DEL TIMESTAMP
+# ============================================================================
+echo "$CURRENT_TIMESTAMP" > "$TIMESTAMP_FILE"
+
+# ============================================================================
+# REPORTE FINAL
+# ============================================================================
+echo ""
+echo "======================================"
+echo "Sincronización completada"
+echo "======================================"
+echo "Canciones agregadas: $CANCIONES_AGREGADAS"
+echo "Canciones ya existentes: $CANCIONES_EXISTENTES"
+echo "Timestamp guardado: $(date -d @$CURRENT_TIMESTAMP '+%Y-%m-%d %H:%M:%S')"
+echo ""
+
+exit 0

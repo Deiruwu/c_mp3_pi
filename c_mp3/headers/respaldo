@@ -1,0 +1,685 @@
+#include <iostream>
+#include <memory>
+#include <vector>
+#include <cstring>
+#include <FLAC/stream_decoder.h>
+#include <FLAC++/metadata.h>
+#include <portaudio.h>
+#include <filesystem>
+#include <random>
+#include <nlohmann/json.hpp>
+#include <fstream>
+#include <csignal>
+#include <atomic>
+#include <thread>
+#include <chrono>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sqlite3.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+// ============================================================================
+// ESTADO GLOBAL
+// ============================================================================
+class EstadoGlobal {
+public:
+    std::atomic<bool> interrumpido{false};
+    std::atomic<bool> pausado{false};
+    std::atomic<bool> siguiente_cancion{false};
+    std::atomic<bool> cancion_anterior{false};
+    std::atomic<uint64_t> samples_procesados{0};
+    std::atomic<unsigned int> sample_rate_actual{0};
+    int cancion_actual_id = -1;
+
+    static EstadoGlobal& instancia() {
+        static EstadoGlobal estado;
+        return estado;
+    }
+
+    int calcular_progreso_ms() const {
+        uint64_t samples = samples_procesados.load();
+        unsigned int rate = sample_rate_actual.load();
+        if (rate == 0) return 0;
+        double segundos = static_cast<double>(samples) / rate;
+        return static_cast<int>(segundos * 1000);
+    }
+
+    void resetear_flags_navegacion() {
+        siguiente_cancion.store(false);
+        cancion_anterior.store(false);
+    }
+
+private:
+    EstadoGlobal() = default;
+};
+
+// ============================================================================
+// CLIENTE ROUTER
+// ============================================================================
+class ClienteRouter {
+private:
+    int socket_fd = -1;
+    std::thread hilo_escucha;
+    public:
+        bool conectado = false;
+
+    void procesar_mensaje(const json& mensaje) {
+        auto& estado = EstadoGlobal::instancia();
+
+        std::string tipo = mensaje.value("type", "");
+
+        if (tipo == "GPIO_COMMAND") {
+            std::string comando = mensaje.value("command", "");
+
+            if (comando == "PAUSE") {
+                bool nuevo_estado = !estado.pausado.load();
+                estado.pausado.store(nuevo_estado);
+                std::cout << "[C++] " << (nuevo_estado ? "PAUSADO" : "REPRODUCIENDO") << "\n";
+                enviar_estado(nuevo_estado);
+
+            } else if (comando == "NEXT") {
+                std::cout << "[C++] Siguiente canción\n";
+                estado.siguiente_cancion.store(true);
+
+            } else if (comando == "PREV") {
+                std::cout << "[C++] Canción anterior\n";
+                estado.cancion_anterior.store(true);
+
+            } else if (comando == "SUBIR VOLUMEN") {
+                system("amixer set 'Master' 5%+ > /dev/null 2>&1");
+                int vol = obtener_volumen_actual();
+                std::cout << "[C++] Volumen: " << vol << "\n";
+                enviar_volumen(vol);
+            } else if (comando == "BAJAR VOLUMEN") {
+                system("amixer set 'Master' 5%- > /dev/null 2>&1");
+                int vol = obtener_volumen_actual();
+                std::cout << "[C++] Volumen: " << vol << "\n";
+                enviar_volumen(vol);
+            }
+        }
+    }
+
+    void escuchar_mensajes() {
+        char buffer[1024];
+        std::string buffer_acumulado;
+        auto& estado = EstadoGlobal::instancia();
+
+        while (!estado.interrumpido.load() && conectado) {
+            memset(buffer, 0, sizeof(buffer));
+            int n = read(socket_fd, buffer, sizeof(buffer) - 1);
+
+            if (n <= 0) {
+                std::cerr << "[C++] Conexión con router perdida\n";
+                conectado = false;
+                break;
+            }
+
+            buffer_acumulado += std::string(buffer, n);
+
+            size_t pos;
+            while ((pos = buffer_acumulado.find('\n')) != std::string::npos) {
+                std::string linea = buffer_acumulado.substr(0, pos);
+                buffer_acumulado.erase(0, pos + 1);
+
+                if (!linea.empty()) {
+                    try {
+                        json msg = json::parse(linea);
+                        procesar_mensaje(msg);
+                    } catch (...) {
+                        // Ignorar mensajes mal formados
+                    }
+                }
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        close(socket_fd);
+    }
+
+public:
+    bool conectar(const std::string& host, int port) {
+        socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (socket_fd < 0) return false;
+
+        struct sockaddr_in serv_addr;
+        serv_addr.sin_family = AF_INET;
+        serv_addr.sin_port = htons(port);
+
+        if (inet_pton(AF_INET, host.c_str(), &serv_addr.sin_addr) <= 0) {
+            close(socket_fd);
+            return false;
+        }
+
+        if (connect(socket_fd, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+            close(socket_fd);
+            return false;
+        }
+
+        // Identificarse con el router
+        json identificacion;
+        identificacion["type"] = "IDENTIFY";
+        identificacion["name"] = "cpp_player";
+        std::string msg = identificacion.dump() + "\n";
+        send(socket_fd, msg.c_str(), msg.length(), 0);
+
+        conectado = true;
+        std::cout << "[C++] Conectado al router en " << host << ":" << port << "\n";
+
+        hilo_escucha = std::thread(&ClienteRouter::escuchar_mensajes, this);
+        hilo_escucha.detach();
+
+        return true;
+    }
+
+    void enviar_cancion(int song_id) {
+        if (!conectado) return;
+
+        json mensaje;
+        mensaje["type"] = "SONG_UPDATE";
+        mensaje["song_id"] = song_id;
+
+        std::string msg_str = mensaje.dump() + "\n";
+        send(socket_fd, msg_str.c_str(), msg_str.length(), 0);
+    }
+
+    void enviar_progreso(int progreso_ms) {
+        if (!conectado) return;
+
+        json mensaje;
+        mensaje["type"] = "PROGRESS_UPDATE";
+        mensaje["progress_ms"] = progreso_ms;
+
+        std::string msg_str = mensaje.dump() + "\n";
+        send(socket_fd, msg_str.c_str(), msg_str.length(), 0);
+    }
+
+    void enviar_estado(bool pausado) {
+        if (!conectado) return;
+
+        json mensaje;
+        mensaje["type"] = "STATE_UPDATE";
+        mensaje["is_playing"] = !pausado;
+        mensaje["paused"] = pausado;
+
+        std::string msg_str = mensaje.dump() + "\n";
+        send(socket_fd, msg_str.c_str(), msg_str.length(), 0);
+    }
+
+    void enviar_volumen(int volumen) {
+        if (!conectado) return;
+
+        json mensaje;
+        mensaje["type"] = "VOLUME_UPDATE";
+        mensaje["volume"] = volumen;
+
+        std::string msg_str = mensaje.dump() + "\n";
+        send(socket_fd, msg_str.c_str(), msg_str.length(), 0);
+    }
+
+    int obtener_volumen_actual() {
+        FILE* fp = popen("amixer get 'Master' | grep -oP '\\d+(?=%)' | head -1", "r");
+        if (!fp) return 50;
+
+        char buffer[16];
+        if (fgets(buffer, sizeof(buffer), fp) != nullptr) {
+            pclose(fp);
+            return atoi(buffer);
+        }
+        pclose(fp);
+        return 50;
+    }
+
+    ~ClienteRouter() {
+        conectado = false;
+        if (socket_fd >= 0) {
+            close(socket_fd);
+        }
+    }
+};
+
+// ============================================================================
+// GESTOR DE BASE DE DATOS
+// ============================================================================
+class GestorDB {
+private:
+    sqlite3* db = nullptr;
+    std::string db_path;
+
+public:
+    GestorDB(const std::string& path) : db_path(path) {}
+
+    bool conectar() {
+        int rc = sqlite3_open(db_path.c_str(), &db);
+        if (rc != SQLITE_OK) {
+            std::cerr << "[DB] Error al abrir: " << sqlite3_errmsg(db) << "\n";
+            return false;
+        }
+        return true;
+    }
+
+    struct Cancion {
+        int id;
+        std::string titulo;
+        std::string artista;
+        std::string album;
+        int duracion_ms;
+        std::string ruta;
+    };
+
+    bool obtener_cancion(int id, Cancion& cancion) {
+        const char* sql = "SELECT id, titulo, artista, album, duracion, ruta FROM canciones WHERE id = ?";
+        sqlite3_stmt* stmt;
+
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+
+        sqlite3_bind_int(stmt, 1, id);
+
+        bool encontrado = false;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            cancion.id = sqlite3_column_int(stmt, 0);
+            cancion.titulo = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+
+            const char* artista_ptr = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            cancion.artista = artista_ptr ? artista_ptr : "";
+
+            const char* album_ptr = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+            cancion.album = album_ptr ? album_ptr : "";
+
+            cancion.duracion_ms = sqlite3_column_int(stmt, 4);
+            cancion.ruta = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5));
+            encontrado = true;
+        }
+
+        sqlite3_finalize(stmt);
+        return encontrado;
+    }
+
+    std::vector<int> obtener_ids_playlist(int playlist_id) {
+        std::vector<int> ids;
+        const char* sql = R"(
+            SELECT c.id
+            FROM playlist_canciones pc
+            JOIN canciones c ON pc.cancion_id = c.id
+            WHERE pc.playlist_id = ?
+            ORDER BY pc.posicion_en_la_playlist
+        )";
+
+        sqlite3_stmt* stmt;
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return ids;
+        }
+
+        sqlite3_bind_int(stmt, 1, playlist_id);
+
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            ids.push_back(sqlite3_column_int(stmt, 0));
+        }
+
+        sqlite3_finalize(stmt);
+        return ids;
+    }
+
+    ~GestorDB() {
+        if (db) {
+            sqlite3_close(db);
+        }
+    }
+};
+
+// ============================================================================
+// REPRODUCTOR DE AUDIO
+// ============================================================================
+class DatosReproductor {
+public:
+    unsigned int canales = 0;
+    unsigned int frecuencia = 0;
+    unsigned int bits = 0;
+    uint64_t total_samples = 0;
+    unsigned int duration_ms = 0;
+    PaStream* stream = nullptr;
+    bool pa_iniciado = false;
+
+    ~DatosReproductor() {
+        if (pa_iniciado && stream) {
+            Pa_StopStream(stream);
+            Pa_CloseStream(stream);
+            Pa_Terminate();
+        }
+    }
+
+    void abrir_portaudio() {
+        if (pa_iniciado) return;
+
+        Pa_Initialize();
+        auto* old_stderr = stderr;
+        freopen("/dev/null", "w", stderr);  // silenciar
+        Pa_Initialize();
+        fflush(stderr);
+        stderr = old_stderr;  // restaurar
+
+
+        PaStreamParameters outParams{};
+        outParams.device = Pa_GetDefaultOutputDevice();
+        outParams.channelCount = static_cast<int>(canales);
+        outParams.sampleFormat = paFloat32;
+        outParams.suggestedLatency = 0.1;
+
+        PaError err = Pa_OpenStream(
+            &stream, nullptr, &outParams,
+            static_cast<double>(frecuencia),
+            1024,
+            paNoFlag, nullptr, nullptr
+        );
+
+        if (err == paNoError) {
+            Pa_StartStream(stream);
+            pthread_t thread = pthread_self();
+            pthread_setschedprio(thread, sched_get_priority_max(SCHED_FIFO));
+            pa_iniciado = true;
+        } else {
+            std::cerr << "[AUDIO] ERROR PortAudio: " << Pa_GetErrorText(err) << "\n";
+        }
+    }
+};
+
+// Callbacks FLAC
+FLAC__StreamDecoderWriteStatus callback_escritura(
+    const FLAC__StreamDecoder*,
+    const FLAC__Frame* frame,
+    const FLAC__int32* const buffer[],
+    void* cliente) {
+
+    auto& estado = EstadoGlobal::instancia();
+
+    // Verificar pausa
+    while (estado.pausado.load() && !estado.interrumpido.load() &&
+           !estado.siguiente_cancion.load() && !estado.cancion_anterior.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    // Verificar interrupciones
+    if (estado.interrumpido.load() || estado.siguiente_cancion.load() || estado.cancion_anterior.load()) {
+        return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    }
+
+    auto* datos = static_cast<DatosReproductor*>(cliente);
+    int frames = static_cast<int>(frame->header.blocksize);
+    int canales = static_cast<int>(frame->header.channels);
+    int bits = static_cast<int>(datos->bits);
+
+    estado.samples_procesados.fetch_add(frames);
+
+    if (!datos->pa_iniciado) {
+        return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+    }
+
+    std::vector<float> salida(frames * canales);
+    float divisor = static_cast<float>(1u << (bits - 1));
+
+    for (int i = 0; i < frames; i++) {
+        for (int j = 0; j < canales; j++) {
+            salida[i * canales + j] = static_cast<float>(buffer[j][i]) / divisor;
+        }
+    }
+
+    PaError err = Pa_WriteStream(datos->stream, salida.data(), frames);
+    if (err != paNoError) {
+        std::cerr << "[AUDIO] ERROR Pa_WriteStream: " << Pa_GetErrorText(err) << "\n";
+    }
+
+    return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+}
+
+void callback_metadatos(const FLAC__StreamDecoder*,
+                        const FLAC__StreamMetadata* metadata,
+                        void* cliente) {
+    auto* datos = static_cast<DatosReproductor*>(cliente);
+
+    if (metadata->type == FLAC__METADATA_TYPE_STREAMINFO) {
+        datos->canales = metadata->data.stream_info.channels;
+        datos->frecuencia = metadata->data.stream_info.sample_rate;
+        datos->bits = metadata->data.stream_info.bits_per_sample;
+        datos->total_samples = metadata->data.stream_info.total_samples;
+
+        EstadoGlobal::instancia().sample_rate_actual.store(datos->frecuencia);
+
+        if (datos->frecuencia > 0 && datos->total_samples > 0) {
+            double duracion = static_cast<double>(datos->total_samples) / datos->frecuencia;
+            datos->duration_ms = static_cast<unsigned int>(duracion * 1000);
+        }
+
+        datos->abrir_portaudio();
+
+        std::cout << "[AUDIO] Calidad: " << datos->frecuencia << " Hz, "
+          << datos->bits << " bits, "
+          << datos->canales << " canales\n";
+    }
+}
+
+void callback_error(const FLAC__StreamDecoder*,
+                    FLAC__StreamDecoderErrorStatus status,
+                    void*) {
+    std::cerr << "[FLAC] ERROR: " << FLAC__StreamDecoderErrorStatusString[status] << "\n";
+}
+
+class ReproductorFLAC {
+private:
+    std::unique_ptr<FLAC__StreamDecoder, decltype(&FLAC__stream_decoder_delete)> decodificador;
+    DatosReproductor datos;
+
+public:
+    ReproductorFLAC() : decodificador(nullptr, &FLAC__stream_decoder_delete) {}
+
+    int decodificar_audio(const std::string& archivo) {
+        auto& estado = EstadoGlobal::instancia();
+        if (estado.interrumpido.load()) return -1;
+
+        decodificador.reset(FLAC__stream_decoder_new());
+        if (!decodificador) {
+            std::cerr << "[FLAC] ERROR: No se pudo crear decodificador\n";
+            return -1;
+        }
+
+        FLAC__stream_decoder_set_md5_checking(decodificador.get(), true);
+
+        FLAC__StreamDecoderInitStatus status = FLAC__stream_decoder_init_file(
+            decodificador.get(), archivo.c_str(),
+            callback_escritura, callback_metadatos, callback_error, &datos
+        );
+
+        if (status != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
+            std::cerr << "[FLAC] ERROR inicialización: "
+                      << FLAC__StreamDecoderInitStatusString[status] << "\n";
+            return -1;
+        }
+
+        bool resultado = true;
+        while (resultado && !estado.interrumpido.load() &&
+               !estado.siguiente_cancion.load() && !estado.cancion_anterior.load()) {
+            resultado = FLAC__stream_decoder_process_single(decodificador.get());
+
+            FLAC__StreamDecoderState state = FLAC__stream_decoder_get_state(decodificador.get());
+            if (state == FLAC__STREAM_DECODER_END_OF_STREAM) break;
+            if (state >= FLAC__STREAM_DECODER_ABORTED) break;
+        }
+
+        FLAC__stream_decoder_finish(decodificador.get());
+        return 0;
+    }
+};
+
+// ============================================================================
+// GESTOR DE PLAYLIST
+// ============================================================================
+class GestorPlaylist {
+private:
+    std::vector<int> ids_canciones;
+    std::vector<int> indices;
+    int posicion_actual = 0;
+    GestorDB* db;
+
+    void shuffle() {
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        for (int i = indices.size() - 1; i > 0; i--) {
+            std::uniform_int_distribution<> dist(0, i);
+            std::swap(indices[i], indices[dist(gen)]);
+        }
+    }
+
+public:
+    GestorPlaylist(GestorDB* database) : db(database) {}
+
+    bool cargar_playlist(int playlist_id) {
+        std::cout << "[C++] Cargando playlist " << playlist_id << "\n";
+
+        ids_canciones = db->obtener_ids_playlist(playlist_id);
+
+        if (ids_canciones.empty()) return false;
+
+        indices.resize(ids_canciones.size());
+        for (size_t i = 0; i < ids_canciones.size(); i++) {
+            indices[i] = i;
+        }
+        shuffle();
+
+        return true;
+    }
+
+    int id_cancion_actual() const {
+        return ids_canciones[indices[posicion_actual]];
+    }
+
+    void siguiente() {
+        posicion_actual = (posicion_actual + 1) % ids_canciones.size();
+    }
+
+    void anterior() {
+        posicion_actual = (posicion_actual - 1 + ids_canciones.size()) % ids_canciones.size();
+    }
+
+    size_t total() const { return ids_canciones.size(); }
+    int posicion() const { return posicion_actual; }
+};
+
+// ============================================================================
+// MANEJADOR DE SEÑALES
+// ============================================================================
+void manejador_interrupcion(int signal) {
+    if (signal == SIGINT) {
+        auto& estado = EstadoGlobal::instancia();
+        std::cout << "\n[C++] Interrupción detectada (Ctrl+C)\n";
+        estado.interrumpido.store(true);
+    }
+}
+
+// ============================================================================
+// MAIN
+// ============================================================================
+int main() {
+    signal(SIGINT, manejador_interrupcion);
+    auto& estado = EstadoGlobal::instancia();
+
+    std::cout << "[C++] Reproductor iniciando...\n";
+
+    // Conectar a la base de datos
+    std::string home = std::getenv("HOME");
+    std::string db_path = home + "/pi_proyect/reproductor.db";
+
+    GestorDB db(db_path);
+    if (!db.conectar()) {
+        std::cerr << "[C++] ERROR: No se pudo conectar a la base de datos\n";
+        return -1;
+    }
+    std::cout << "[C++] Base de datos conectada\n";
+
+    // Conectar al router
+    ClienteRouter router;
+    if (!router.conectar("127.0.0.1", 5005)) {
+        std::cerr << "[C++] ERROR: No se pudo conectar al router\n";
+        std::cerr << "[C++] Continuando sin comunicación con Python\n";
+    }
+
+    // Cargar playlist (ID 1 por defecto, puedes cambiarlo)
+    GestorPlaylist playlist(&db);
+    if (!playlist.cargar_playlist(2)) {
+        std::cerr << "[C++] ERROR: No se pudieron cargar canciones de la playlist\n";
+        return -1;
+    }
+
+    std::cout << "[C++] Canciones cargadas: " << playlist.total() << "\n\n";
+
+    // Thread para enviar progreso periódicamente
+    std::thread progreso_thread([&router, &estado]() {
+        while (!estado.interrumpido.load()) {
+            if (!estado.pausado.load()) {
+                int progreso = estado.calcular_progreso_ms();
+                router.enviar_progreso(progreso);
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    });
+    progreso_thread.detach();
+
+    std::thread conectar_socket([&router, &estado]() {
+    while (true) {
+        if (!router.conectado) {
+            router.conectar("127.0.0.1", 5005);
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+});
+    conectar_socket.detach();
+
+    // Loop principal
+    while (!estado.interrumpido.load()) {
+        int song_id = playlist.id_cancion_actual();
+
+        GestorDB::Cancion cancion;
+        if (!db.obtener_cancion(song_id, cancion)) {
+            std::cerr << "[C++] ERROR: No se pudo obtener canción con ID " << song_id << "\n";
+            playlist.siguiente();
+            continue;
+        }
+
+        std::cout << "\n[" << (playlist.posicion() + 1) << "/" << playlist.total()
+                  << "] " << cancion.titulo << " - " << cancion.artista << "\n";
+
+        estado.samples_procesados.store(0);
+        estado.cancion_actual_id = song_id;
+
+        // Notificar al router sobre la nueva canción
+        router.enviar_cancion(song_id);
+        router.enviar_estado(false); // No pausado
+
+        estado.resetear_flags_navegacion();
+
+        // Reproducir
+        ReproductorFLAC reproductor;
+        reproductor.decodificar_audio(cancion.ruta);
+
+        if (estado.interrumpido.load()) {
+            break;
+        }
+
+        // Navegación
+        if (estado.siguiente_cancion.load())
+            playlist.siguiente();
+        else if (estado.cancion_anterior.load())
+            playlist.anterior();
+        else
+            playlist.siguiente();
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    std::cout << "\n[C++] Reproductor detenido\n";
+    return 0;
+}

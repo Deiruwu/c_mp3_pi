@@ -1,0 +1,20 @@
+# Entornos virtuales y Python
+.venv/
+__pycache__/
+*.pyc
+
+# Compilación de C++
+c_mp3/build/
+c_mp3/cmake-build-debug/
+
+# IDEs
+.idea/
+
+# Bases de datos y logs (Evita subir binarios mutables)
+*.db
+*.sqlite
+ultimo_check.txt
+
+# Papelera y OS
+.Trash-1000/
+.DS_Store

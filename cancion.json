@@ -1,0 +1,18 @@
+{
+    "is_playing": false,
+    "item": {
+        "album": {
+            "name": "Daltónico",
+            "release_date": ""
+        },
+        "artists": [
+            {
+                "name": "Enjambre"
+            }
+        ],
+        "duration_ms": 194670,
+        "name": "La Duda"
+    },
+    "paused": false,
+    "progress_ms": 150357
+}
